@@ -1,0 +1,11 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Navbar height variable (matches h-16) */
+:root { --nav-h: 64px; }
+
+html, body { height: 100%; }
+body { background: #f6f8fb; color: #0f172a; }
+
+.container { @apply mx-auto px-4 sm:px-6 lg:px-8; }
