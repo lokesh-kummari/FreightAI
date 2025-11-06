@@ -1,0 +1,84 @@
+name: CD • AWS ECS (Fargate)
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+env:
+  AWS_REGION: ${{ secrets.AWS_REGION }}
+  CLUSTER: freightai-cluster
+  SERVICE_API: freightai-api
+  SERVICE_WEB: freightai-frontend
+  IMAGE_API: ghcr.io/${{ github.repository_owner }}/freightai-api:latest
+  IMAGE_WEB: ghcr.io/${{ github.repository_owner }}/freightai-frontend:latest
+
+jobs:
+  build-push:
+    name: Build & Push to GHCR
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile
+          push: true
+          tags: ${{ env.IMAGE_API }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: ./frontend
+          file: ./frontend/Dockerfile
+          push: true
+          tags: ${{ env.IMAGE_WEB }}
+
+  deploy:
+    name: Update ECS services
+    runs-on: ubuntu-latest
+    needs: build-push
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Download current task definitions
+        run: |
+          aws ecs describe-task-definition --task-definition ${SERVICE_API} --query taskDefinition > api-td.json
+          aws ecs describe-task-definition --task-definition ${SERVICE_WEB} --query taskDefinition > web-td.json
+
+      - name: Patch images in task defs
+        run: |
+          cat api-td.json | jq '.containerDefinitions[0].image="${{ env.IMAGE_API }}" | del(.taskDefinitionArn,.revision,.status,.registeredAt,.registeredBy,.compatibilities,.requiresAttributes)' > api-td-new.json
+          cat web-td.json | jq '.containerDefinitions[0].image="${{ env.IMAGE_WEB }}" | del(.taskDefinitionArn,.revision,.status,.registeredAt,.registeredBy,.compatibilities,.requiresAttributes)' > web-td-new.json
+
+      - name: Register new Task Definitions
+        run: |
+          API_TD_ARN=$(aws ecs register-task-definition --cli-input-json file://api-td-new.json --query taskDefinition.taskDefinitionArn --output text)
+          echo "API_TD_ARN=$API_TD_ARN" >> $GITHUB_ENV
+          WEB_TD_ARN=$(aws ecs register-task-definition --cli-input-json file://web-td-new.json --query taskDefinition.taskDefinitionArn --output text)
+          echo "WEB_TD_ARN=$WEB_TD_ARN" >> $GITHUB_ENV
+
+      - name: Update Services
+        run: |
+          aws ecs update-service --cluster ${CLUSTER} --service ${SERVICE_API} --task-definition $API_TD_ARN
+          aws ecs update-service --cluster ${CLUSTER} --service ${SERVICE_WEB} --task-definition $WEB_TD_ARN
+
+      - name: Wait for stable services
+        run: |
+          aws ecs wait services-stable --cluster ${CLUSTER} --services ${SERVICE_API} ${SERVICE_WEB}
